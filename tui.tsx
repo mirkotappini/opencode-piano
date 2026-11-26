@@ -8,11 +8,13 @@
 // ha aperto o modificato nei suoi tool. Se non basta, `/plan use <repo>`
 // collega il piano a mano (e resta collegato).
 
-import { For, Show, createMemo, createSignal } from "solid-js"
-import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs"
+import { ErrorBoundary, For, Show, createMemo, createSignal } from "solid-js"
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from "node:fs"
 import { basename, dirname, isAbsolute, join } from "node:path"
+import { homedir } from "node:os"
 
 const PLAN_REL = join(".agents", "plan.md")
+const HOME = homedir()
 const POLL_MS = 1500
 const SCAN_MESSAGES = 120
 
@@ -70,18 +72,38 @@ function parsePlan(text: string, root: string): Plan {
 
 const rootCache = new Map<string, string | undefined>()
 
-function gitRoot(directory?: string): string | undefined {
+function canonical(path: string): string {
+  try {
+    return realpathSync(path)
+  } catch {
+    return path
+  }
+}
+
+// $HOME e / non sono progetti: un piano che vive lì non appartiene a nessuna sessione.
+function protectedDir(directory: string): boolean {
+  return directory === "/" || directory === canonical(HOME)
+}
+
+// Radice del progetto di una cartella: il repo git più vicino, oppure la prima
+// cartella con un .agents/plan.md proprio. La risalita si ferma *prima* di
+// accettare $HOME o /, anche quando lì esiste un piano.
+function planRoot(directory?: string): string | undefined {
   if (!directory) return undefined
+  let current = canonical(directory)
+  if (protectedDir(current)) {
+    rootCache.set(directory, undefined)
+    return undefined
+  }
   if (rootCache.has(directory)) return rootCache.get(directory)
-  let current = directory
   let found: string | undefined
   for (let depth = 0; depth < 16; depth += 1) {
-    if (existsSync(join(current, ".git"))) {
+    if (existsSync(join(current, ".git")) || existsSync(join(current, PLAN_REL))) {
       found = current
       break
     }
     const parent = dirname(current)
-    if (parent === current) break
+    if (parent === current || protectedDir(parent)) break
     current = parent
   }
   rootCache.set(directory, found)
@@ -90,22 +112,6 @@ function gitRoot(directory?: string): string | undefined {
 
 function planPath(root: string) {
   return join(root, PLAN_REL)
-}
-
-// Radice del piano: la radice git, oppure la prima cartella che contiene già un
-// .agents/plan.md (progetti non ancora sotto git: un gioco, un documento).
-function planRoot(directory?: string): string | undefined {
-  if (!directory) return undefined
-  const root = gitRoot(directory)
-  if (root) return root
-  let current = directory
-  for (let depth = 0; depth < 6; depth += 1) {
-    if (existsSync(join(current, PLAN_REL))) return current
-    const parent = dirname(current)
-    if (parent === current) return undefined
-    current = parent
-  }
-  return undefined
 }
 
 function modified(file: string) {
@@ -167,7 +173,6 @@ export default {
     const [expanded, setExpanded] = createSignal(false)
     const [showDone, setShowDone] = createSignal(false)
     const timer = setInterval(() => setRefresh((value) => value + 1), POLL_MS)
-    const activity = new Map<string, { count: number; root?: string }>()
 
     function directoryOf(sessionID?: string): string | undefined {
       try {
@@ -182,14 +187,77 @@ export default {
       return undefined
     }
 
-    function resolveRoot(sessionID?: string): string | undefined {
+    const PATH_RE = /\/(?:home|Users|srv|opt|mnt)\/[^\s"'`;|&()]+/g
+    const suggestions = new Map<string, { root?: string; at: number }>()
+
+    function messageList(sessionID: string): any[] {
+      try {
+        const store = api.data?.session?.message
+        if (!store?.list) return []
+        const raw = store.list(sessionID)
+        if (Array.isArray(raw)) return raw
+        if (Array.isArray(raw?.data)) return raw.data
+        return []
+      } catch {
+        return []
+      }
+    }
+
+    // Percorsi citati nei *tool* della sessione (non nel testo): sono quelli che
+    // dicono su quale repo si sta lavorando.
+    function toolPaths(messages: any[]): string[] {
+      const out: string[] = []
+      for (const message of messages.slice().reverse()) {
+        const parts = message?.content ?? message?.parts ?? []
+        if (!Array.isArray(parts)) continue
+        for (const part of parts) {
+          if (part?.type !== "tool") continue
+          const input = part?.state?.input ?? part?.input ?? {}
+          for (const key of ["filePath", "path", "directory", "cwd", "pattern", "command"]) {
+            const value = input?.[key]
+            if (typeof value !== "string") continue
+            const matches = value.match(PATH_RE)
+            if (matches) for (const match of matches) out.push(match.replace(/[.,:]+$/, ""))
+          }
+        }
+        if (out.length > 120) break
+      }
+      return out
+    }
+
+    // Proposta automatica (sola lettura): il repo più recente toccato dalla
+    // sessione che abbia davvero un piano. Non viene mai usata per scrivere.
+    function suggestedRoot(sessionID?: string): string | undefined {
+      if (!sessionID) return undefined
+      const cached = suggestions.get(sessionID)
+      const now = Date.now()
+      if (cached && now - cached.at < 10_000) return cached.root
+      let root: string | undefined
+      for (const candidate of toolPaths(messageList(sessionID))) {
+        const found = planRoot(candidate)
+        if (found && existsSync(planPath(found))) {
+          root = found
+          break
+        }
+      }
+      suggestions.set(sessionID, { root, at: now })
+      return root
+    }
+
+    type RootInfo = { root?: string; source?: "link" | "project" | "suggested" }
+
+    function resolveRootInfo(sessionID?: string): RootInfo {
       const linked = sessionID ? links[sessionID] : undefined
-      if (linked && existsSync(planPath(linked))) return linked
-      // Nessuna euristica: il piano è quello della cartella della sessione.
-      // Se la sessione non è dentro un progetto, non c'è piano da mostrare.
-      const root = planRoot(directoryOf(sessionID))
-      if (root && existsSync(planPath(root))) return root
-      return undefined
+      if (linked && existsSync(planPath(linked))) return { root: linked, source: "link" }
+      const project = planRoot(directoryOf(sessionID))
+      if (project && existsSync(planPath(project))) return { root: project, source: "project" }
+      const suggested = suggestedRoot(sessionID)
+      if (suggested) return { root: suggested, source: "suggested" }
+      return {}
+    }
+
+    function resolveRoot(sessionID?: string): string | undefined {
+      return resolveRootInfo(sessionID).root
     }
 
     function read(sessionID?: string): Plan | undefined {
@@ -198,7 +266,15 @@ export default {
     }
 
     function write(sessionID: string | undefined, mutate: (lines: string[], root: string) => string[]) {
-      const root = resolveRoot(sessionID)
+      const info = resolveRootInfo(sessionID)
+      if (info.source === "suggested") {
+        api.ui.toast.show({
+          message: `Piano suggerito (${basename(info.root!)}): /plan use ${basename(info.root!)} per collegarlo e poterlo modificare`,
+          variant: "error",
+        })
+        return undefined
+      }
+      const root = info.root
       if (!root) return undefined
       const file = planPath(root)
       const lines = existsSync(file) ? readFileSync(file, "utf8").split("\n") : ["# Piano", ""]
@@ -220,11 +296,11 @@ export default {
       const directory = directoryOf(sessionID)
       const name = argument.replace(/\/+$/, "")
       let target: string | undefined
-      if (isAbsolute(name)) target = existsSync(planPath(name)) ? name : gitRoot(name)
+      if (isAbsolute(name)) target = existsSync(planPath(name)) ? name : planRoot(name)
       if (!target && directory) {
         const direct = join(directory, name)
         if (existsSync(planPath(direct))) target = direct
-        else if (gitRoot(direct) && existsSync(planPath(gitRoot(direct)!))) target = gitRoot(direct)
+        else if (planRoot(direct) && existsSync(planPath(planRoot(direct)!))) target = planRoot(direct)
       }
       if (!target && directory) target = available(directory).find((path) => basename(path) === name)
       if (!target || !existsSync(planPath(target)))
@@ -300,6 +376,19 @@ export default {
     }
 
     function Sidebar(props: { sessionID: string }) {
+      const directory = () => directoryOf(props.sessionID)
+      const inProject = () => planRoot(directory()) !== undefined
+      const candidates = createMemo(() => {
+        refresh()
+        const dir = directory()
+        if (!dir || inProject()) return []
+        return available(dir)
+      })
+      const openPanel = () => {
+        try {
+          api.ui.panel.open("piano")
+        } catch {}
+      }
       const plan = createMemo(() => {
         refresh()
         return read(props.sessionID)
@@ -326,23 +415,46 @@ export default {
           {`${glyph(step)} ${clip(plain(step.text), 32)}`}
         </text>
       )
+      const rootInfo = createMemo(() => {
+        refresh()
+        return resolveRootInfo(props.sessionID)
+      })
       const header = createMemo(() => {
         const value = plan()
         if (!value) return ""
         const name = clip(plain(value.title ?? basename(value.root)), 20)
+        if (rootInfo().source === "suggested") return `${basename(value.root)}  ${value.done}/${value.total}`
         const mark = value.remaining === 0 ? "✓" : expanded() ? "▼" : "▶"
-        return `${mark} PIANO · ${name}  ${value.done}/${value.total}`
+        return `${mark} ${name}  ${value.done}/${value.total}`
       })
+      const palette = (group: string, step: string, fallback: string) => {
+        const value = api.theme?.hue?.[group]?.[step]
+        return typeof value === "string" ? value : fallback
+      }
+      const badgeBg = () => palette("blue", "200", "#5c9cf5")
+      const badgeFg = () => (typeof api.theme?.text?.base === "string" ? api.theme.text.base : "#eeeeee")
       const toggle = () => setExpanded(!expanded())
       const toggleDone = () => setShowDone(!showDone())
       const boxHeight = createMemo(
         () => Math.min(Math.max(pending().length + (showDone() ? done().length : 0) + 1, 1), 16),
       )
       return (
-        <Show when={plan() && plan()!.total > 0}>
+        <Show
+          when={plan() && plan()!.total > 0}
+          fallback={
+            <Show when={candidates().length > 0}>
+              <box flexDirection="row" onMouseDown={openPanel}>
+                <text fg={api.theme?.text?.muted}>{`▶ PIANO · /plan per scegliere (${candidates().length})`}</text>
+              </box>
+            </Show>
+          }
+        >
           <box flexDirection="column" gap={0}>
             <box flexDirection="row" onMouseDown={toggle}>
-              <text fg={api.theme?.text?.muted}>{header()}</text>
+              <box backgroundColor={badgeBg()} height={1} flexShrink={0}>
+                <text fg={badgeFg()}>{" PIANO "}</text>
+              </box>
+              <text fg={api.theme?.text?.muted}>{` ${header()}`}</text>
             </box>
             <Show when={!expanded()}>
               <For each={collapsed()}>{(step) => row(step)}</For>
@@ -414,6 +526,11 @@ export default {
               {`Piano · ${plan()!.title ?? basename(plan()!.root)}  ${plan()!.done}/${plan()!.total}  ·  ${plan()!.remaining} da fare`}
             </text>
             <text fg={api.theme?.text?.muted}>{plan()!.root}</text>
+            <Show when={resolveRootInfo(props.panel.sessionID).source === "suggested"}>
+              <text fg={api.theme?.text?.muted}>
+                {`suggerito dalla sessione · /plan use ${basename(plan()!.root)} per collegarlo e poterlo modificare`}
+              </text>
+            </Show>
             <text fg={api.theme?.text?.muted}>{"─".repeat(Math.min(width(), 48))}</text>
             <For each={plan()!.steps}>
               {(step, index) => (
@@ -432,7 +549,11 @@ export default {
 
     api.ui.slot({
       append: "sidebar.content",
-      render: (input: any) => <Sidebar sessionID={input.sessionID} />,
+      render: (input: any) => (
+        <ErrorBoundary fallback={(err: any) => <text fg="red">{`PIANO: errore UI — ${String(err)}`}</text>}>
+          <Sidebar sessionID={input.sessionID} />
+        </ErrorBoundary>
+      ),
     })
 
     api.ui.slot({
