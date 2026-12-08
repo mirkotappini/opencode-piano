@@ -205,40 +205,55 @@ export default {
     }
 
     // Percorsi citati nei *tool* della sessione (non nel testo): sono quelli che
-    // dicono su quale repo si sta lavorando.
+    // dicono su quale repo si sta lavorando. Come i messaggi, anche le parts si
+    // leggono dalla più recente: l'ordine restituito è dal tocco più recente.
+    const LIMIT = 120
     function toolPaths(messages: any[]): string[] {
       const out: string[] = []
       for (const message of messages.slice().reverse()) {
         const parts = message?.content ?? message?.parts ?? []
         if (!Array.isArray(parts)) continue
-        for (const part of parts) {
+        for (const part of parts.slice().reverse()) {
           if (part?.type !== "tool") continue
           const input = part?.state?.input ?? part?.input ?? {}
           for (const key of ["filePath", "path", "directory", "cwd", "pattern", "command"]) {
             const value = input?.[key]
             if (typeof value !== "string") continue
             const matches = value.match(PATH_RE)
-            if (matches) for (const match of matches) out.push(match.replace(/[.,:]+$/, ""))
+            if (!matches) continue
+            for (const match of matches) {
+              if (out.length >= LIMIT) return out
+              out.push(match.replace(/[.,:]+$/, ""))
+            }
           }
         }
-        if (out.length > 120) break
       }
       return out
     }
 
-    // Proposta automatica (sola lettura): il repo più recente toccato dalla
-    // sessione che abbia davvero un piano. Non viene mai usata per scrivere.
+    // Proposta automatica (sola lettura): il repo che compare più spesso nei
+    // tool di questa sessione e che abbia davvero un piano. Almeno due
+    // occorrenze; a parità vince il più recente (toolPaths parte dal recente).
+    // Non viene mai usata per scrivere.
     function suggestedRoot(sessionID?: string): string | undefined {
       if (!sessionID) return undefined
       const cached = suggestions.get(sessionID)
       const now = Date.now()
       if (cached && now - cached.at < (cached.root ? 10_000 : POLL_MS)) return cached.root
-      let root: string | undefined
+      const votes = new Map<string, number>()
       for (const candidate of toolPaths(messageList(sessionID))) {
         const found = planRoot(candidate)
-        if (found && existsSync(planPath(found))) {
-          root = found
-          break
+        if (!found || !existsSync(planPath(found))) continue
+        votes.set(found, (votes.get(found) ?? 0) + 1)
+      }
+      // L'ordine di inserimento è quello del primo tocco, dal più recente: a
+      // parità di voti basta non sostituire chi è già davanti.
+      let root: string | undefined
+      let best = 1
+      for (const [candidate, count] of votes) {
+        if (count > best) {
+          root = candidate
+          best = count
         }
       }
       suggestions.set(sessionID, { root, at: now })
@@ -463,11 +478,13 @@ export default {
         <Show
           when={plan() && plan()!.total > 0}
           fallback={
-            <Show when={candidates().length > 0}>
-              <box flexDirection="row" onMouseDown={openPanel}>
-                <text fg={api.theme?.text?.muted}>{`▶ PIANO · /plan per scegliere (${candidates().length})`}</text>
-              </box>
-            </Show>
+            <box flexDirection="row" onMouseDown={openPanel}>
+              <text fg={api.theme?.text?.muted}>
+                {candidates().length > 0
+                  ? `▶ PIANO · /plan per scegliere (${candidates().length})`
+                  : "▶ PIANO · nessun piano per questa sessione · /plan use <repo>"}
+              </text>
+            </box>
           }
         >
           <box flexDirection="column" gap={0}>

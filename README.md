@@ -16,8 +16,9 @@ you are looking at: what is done, what is in progress, what comes next.
   then the open steps; a plan with nothing open keeps a `✓ … N/N · tutto fatto` line instead of
   disappearing.
 
-If there is no plan for the session, the sidebar may show a `/plan` hint for
-choosing one. It never uses another session's link.
+If there is no plan for the session, the sidebar still shows a one-line `/plan`
+hint — with `/plan use <repo>` when there is no candidate project to choose
+from. It never uses another session's link.
 
 ## Install
 
@@ -84,8 +85,8 @@ The plugin checks three sources, in order:
 
 1. an explicit link for that session (`/plan use <repo>`, persisted);
 2. the project root that contains the session's working directory;
-3. a read-only suggestion from this session's recent tool inputs, if they point
-   to a project with a plan.
+3. a read-only suggestion from the project that appears most often in this
+   session's tool inputs (at least two mentions), if it has a plan.
 
 `$HOME` and `/` are not picked as project roots by automatic discovery. A
 suggested plan must be linked with `/plan use <repo>` before `done`, `start`, or
