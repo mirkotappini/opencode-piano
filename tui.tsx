@@ -70,7 +70,8 @@ function parsePlan(text: string, root: string): Plan {
   }
 }
 
-const rootCache = new Map<string, string | undefined>()
+// Solo esiti positivi: un piano creato mentre la TUI è aperta deve comparire.
+const rootCache = new Map<string, string>()
 
 function canonical(path: string): string {
   try {
@@ -91,11 +92,9 @@ function protectedDir(directory: string): boolean {
 function planRoot(directory?: string): string | undefined {
   if (!directory) return undefined
   let current = canonical(directory)
-  if (protectedDir(current)) {
-    rootCache.set(directory, undefined)
-    return undefined
-  }
-  if (rootCache.has(directory)) return rootCache.get(directory)
+  if (protectedDir(current)) return undefined
+  const cached = rootCache.get(directory)
+  if (cached) return cached
   let found: string | undefined
   for (let depth = 0; depth < 16; depth += 1) {
     if (existsSync(join(current, ".git")) || existsSync(join(current, PLAN_REL))) {
@@ -106,7 +105,7 @@ function planRoot(directory?: string): string | undefined {
     if (parent === current || protectedDir(parent)) break
     current = parent
   }
-  rootCache.set(directory, found)
+  if (found) rootCache.set(directory, found)
   return found
 }
 
@@ -188,6 +187,8 @@ export default {
     }
 
     const PATH_RE = /\/(?:home|Users|srv|opt|mnt)\/[^\s"'`;|&()]+/g
+    // Gli esiti positivi durano un po' (scandire i messaggi costa); i negativi
+    // solo un giro di poll, così un piano creato a TUI aperta compare subito.
     const suggestions = new Map<string, { root?: string; at: number }>()
 
     function messageList(sessionID: string): any[] {
@@ -231,7 +232,7 @@ export default {
       if (!sessionID) return undefined
       const cached = suggestions.get(sessionID)
       const now = Date.now()
-      if (cached && now - cached.at < 10_000) return cached.root
+      if (cached && now - cached.at < (cached.root ? 10_000 : POLL_MS)) return cached.root
       let root: string | undefined
       for (const candidate of toolPaths(messageList(sessionID))) {
         const found = planRoot(candidate)
@@ -265,23 +266,28 @@ export default {
       return root ? readPlanAt(root) : undefined
     }
 
-    function write(sessionID: string | undefined, mutate: (lines: string[], root: string) => string[]) {
+    type WriteResult = { ok: boolean; suggested?: string }
+
+    // Un piano suggerito non si modifica: il comando esatto è il percorso
+    // assoluto, così non si può finire su un'omonima da un'altra radice.
+    function suggestedHint(root: string) {
+      return `Piano: suggerito, non collegato — /plan use ${root} per collegarlo e poterlo modificare`
+    }
+
+    function write(
+      sessionID: string | undefined,
+      mutate: (lines: string[], root: string) => string[],
+    ): WriteResult {
       const info = resolveRootInfo(sessionID)
-      if (info.source === "suggested") {
-        api.ui.toast.show({
-          message: `Piano suggerito (${basename(info.root!)}): /plan use ${basename(info.root!)} per collegarlo e poterlo modificare`,
-          variant: "error",
-        })
-        return undefined
-      }
+      if (info.source === "suggested") return { ok: false, suggested: info.root! }
       const root = info.root
-      if (!root) return undefined
+      if (!root) return { ok: false }
       const file = planPath(root)
       const lines = existsSync(file) ? readFileSync(file, "utf8").split("\n") : ["# Piano", ""]
       mkdirSync(dirname(file), { recursive: true })
       writeFileSync(file, mutate(lines, root).join("\n"), "utf8")
       setRefresh((value) => value + 1)
-      return root
+      return { ok: true }
     }
 
     function activeSession() {
@@ -294,15 +300,24 @@ export default {
 
     function link(sessionID: string | undefined, argument: string) {
       const directory = directoryOf(sessionID)
-      const name = argument.replace(/\/+$/, "")
-      let target: string | undefined
-      if (isAbsolute(name)) target = existsSync(planPath(name)) ? name : planRoot(name)
-      if (!target && directory) {
-        const direct = join(directory, name)
-        if (existsSync(planPath(direct))) target = direct
-        else if (planRoot(direct) && existsSync(planPath(planRoot(direct)!))) target = planRoot(direct)
+      const trimmed = argument.trim()
+      const name = trimmed.replace(/\/+$/, "")
+      const absolute = isAbsolute(trimmed)
+      // Un percorso inesistente non risale ai genitori: altrimenti un refuso
+      // finirebbe sul piano corrente. La risalita vale solo per ciò che esiste
+      // (una sottocartella di un repo con piano resta supportata).
+      const resolve = (path: string): string | undefined => {
+        if (!path) return undefined
+        if (existsSync(planPath(path))) return path
+        if (!existsSync(path)) return undefined
+        const root = planRoot(path)
+        return root && existsSync(planPath(root)) ? root : undefined
       }
-      if (!target && directory) target = available(directory).find((path) => basename(path) === name)
+      let target: string | undefined
+      if (absolute) target = resolve(name)
+      else if (directory) target = resolve(join(directory, name))
+      if (!target && !absolute && directory)
+        target = available(directory).find((path) => basename(path) === name)
       if (!target || !existsSync(planPath(target)))
         return api.ui.toast.show({ message: `Piano: nessun piano per «${argument}»`, variant: "error" })
       if (sessionID) setLinks((draft: Record<string, string>) => void (draft[sessionID] = target!))
@@ -316,7 +331,9 @@ export default {
       if (!argument) return api.ui.panel.open("piano")
       const [verb, ...rest] = argument.split(/\s+/)
       if (verb === "use" || verb === "usa") {
-        const name = rest.join(" ").trim()
+        // Argomento letterale: rest.join(" ") normalizzerebbe spazi ripetuti
+        // dentro un percorso esatto.
+        const name = argument.slice(verb.length).trim()
         if (!name) return api.ui.toast.show({ message: "Uso: /plan use <repo>", variant: "error" })
         return link(sessionID, name)
       }
@@ -337,14 +354,16 @@ export default {
       if (verb === "add" || verb === "aggiungi") {
         const text = rest.join(" ").trim()
         if (!text) return api.ui.toast.show({ message: "Uso: /plan add <testo>", variant: "error" })
-        const root = write(sessionID, (lines) => {
+        const result = write(sessionID, (lines) => {
           const body = [...lines]
           while (body.length > 0 && body[body.length - 1].trim() === "") body.pop()
           return [...body, `- [ ] ${text}`, ""]
         })
+        if (result.suggested)
+          return api.ui.toast.show({ message: suggestedHint(result.suggested), variant: "error" })
         return api.ui.toast.show({
-          message: root ? `Piano: aggiunto «${text}»` : "Piano: nessun piano collegato a questa sessione",
-          variant: root ? "success" : "error",
+          message: result.ok ? `Piano: aggiunto «${text}»` : "Piano: nessun piano collegato a questa sessione",
+          variant: result.ok ? "success" : "error",
         })
       }
       if (verb === "done" || verb === "fatto" || verb === "start" || verb === "inizia") {
@@ -354,7 +373,7 @@ export default {
         const next = verb === "done" || verb === "fatto" ? "x" : "~"
         let seen = 0
         let touched = false
-        const root = write(sessionID, (lines) =>
+        const result = write(sessionID, (lines) =>
           lines.map((line) => {
             if (!STEP_RE.test(line)) return line
             seen += 1
@@ -363,13 +382,15 @@ export default {
             return line.replace(/\[[ xX~!]\]/, `[${next}]`)
           }),
         )
+        if (result.suggested)
+          return api.ui.toast.show({ message: suggestedHint(result.suggested), variant: "error" })
         return api.ui.toast.show({
-          message: !root
+          message: !result.ok
             ? "Piano: nessun piano collegato a questa sessione"
             : touched
               ? `Piano: passo ${position} → ${next === "x" ? "fatto" : "in corso"}`
               : `Piano: passo ${position} inesistente`,
-          variant: root && touched ? "success" : "error",
+          variant: result.ok && touched ? "success" : "error",
         })
       }
       api.ui.toast.show({ message: "Uso: /plan [use repo | off | done N | start N | add testo]", variant: "error" })
@@ -452,7 +473,9 @@ export default {
           <box flexDirection="column" gap={0}>
             <box flexDirection="row" onMouseDown={toggle}>
               <box backgroundColor={badgeBg()} height={1} flexShrink={0}>
-                <text fg={badgeFg()}>{" PIANO "}</text>
+                <text fg={badgeFg()}>
+                  <strong>{" PIANO "}</strong>
+                </text>
               </box>
               <text fg={api.theme?.text?.muted}>{` ${header()}`}</text>
             </box>
@@ -471,7 +494,7 @@ export default {
               <scrollbox height={boxHeight()} flexDirection="column">
                 <Show when={done().length > 0}>
                   <box flexDirection="row" onMouseDown={toggleDone}>
-                    <text fg={api.theme?.text?.muted}>
+                    <text fg={color(api, "done")}>
                       {`${showDone() ? "▼" : "▶"} ✓ Fatto (${done().length})`}
                     </text>
                   </box>
@@ -528,7 +551,7 @@ export default {
             <text fg={api.theme?.text?.muted}>{plan()!.root}</text>
             <Show when={resolveRootInfo(props.panel.sessionID).source === "suggested"}>
               <text fg={api.theme?.text?.muted}>
-                {`suggerito dalla sessione · /plan use ${basename(plan()!.root)} per collegarlo e poterlo modificare`}
+                {`suggerito dalla sessione · /plan use ${plan()!.root} per collegarlo e poterlo modificare`}
               </text>
             </Show>
             <text fg={api.theme?.text?.muted}>{"─".repeat(Math.min(width(), 48))}</text>

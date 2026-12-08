@@ -4,20 +4,20 @@ A durable work-plan panel for the [OpenCode](https://opencode.ai) TUI.
 
 The built-in todo list belongs to one session, disappears when the session has no
 pending items, and dies with the session. `opencode-piano` reads a markdown file
-**committed in your repo** (`.agents/plan.md`) and shows the plan of the session
+in your project (`.agents/plan.md`) and shows the plan of the session
 you are looking at: what is done, what is in progress, what comes next.
 
 - **Sidebar section**: `PIANO · OrcaPad 4/13` plus the three closest steps.
   `/plan expand` opens the full list (done steps included) in a scrollable box.
-- **Panel**: `/plan` opens the numbered list, with the full path of the plan file.
+- **Panel**: `/plan` opens the numbered list, with the project directory.
 - **Commands**: `/plan done N`, `/plan start N`, `/plan add text`,
   `/plan expand`, `/plan collapse`, `/plan fatti`, `/plan use <repo>`, `/plan off`.
 - **Done steps are grouped on top**: expanded starts with a `▶ ✓ Fatto (N)` toggle,
   then the open steps; a plan with nothing open keeps a `✓ … N/N · tutto fatto` line instead of
   disappearing.
 
-Nothing is shown for a session that has no plan: the panel never borrows the plan
-of another session.
+If there is no plan for the session, the sidebar may show a `/plan` hint for
+choosing one. It never uses another session's link.
 
 ## Install
 
@@ -45,9 +45,10 @@ host).
 
 ## The plan file
 
-`<project root>/.agents/plan.md`, a plain markdown checklist. The root is the git
-repository when there is one, otherwise the nearest directory that already contains
-`.agents/plan.md` (a game design folder, a document set):
+`<project root>/.agents/plan.md`, a plain markdown checklist. Starting from the
+session directory and walking up, the plugin treats the first directory with
+either `.git` or `.agents/plan.md` as the project root. A plan can live outside
+Git, for example in a game design folder or a document set:
 
 ```md
 # Piano — OrcaPad (Android + iOS)
@@ -79,24 +80,26 @@ the numbers).
 
 ## How a session gets its plan
 
-Only two sources, both deterministic:
+The plugin checks three sources, in order:
 
 1. an explicit link for that session (`/plan use <repo>`, persisted);
-2. the project root that contains the session's working directory.
+2. the project root that contains the session's working directory;
+3. a read-only suggestion from this session's recent tool inputs, if they point
+   to a project with a plan.
 
-There is no guessing from "recently edited files" or "last repo touched": those
-heuristics link a session to work that belongs to another conversation. Otherwise the
-sidebar stays empty. Links are stored in the plugin's own state
-(`plugin.piano.links.json`, managed by OpenCode), one entry per session id, so a
-plan never leaks into an unrelated conversation. `/plan off` clears the link.
+`$HOME` and `/` are not picked as project roots by automatic discovery. A
+suggested plan must be linked with `/plan use <repo>` before `done`, `start`, or
+`add` can modify it. The panel gives the absolute path for linking a suggestion,
+so projects with the same name stay distinct. `/plan off` removes the explicit
+link for the current session, so the plugin falls back to the remaining sources.
 
 ## Notes
 
 - UI strings are in Italian; the plan format is language-agnostic.
 - The plugin only writes to the plan file (`done`, `start`, `add`); the agent
   normally keeps it updated while it works.
-- `tui.tsx` is the whole implementation. It is deliberately small: read the file
-  on a 1.5 s timer, no caches to invalidate, no dependencies beyond the host.
+- `tui.tsx` is the whole implementation. The plan view refreshes every 1.5 s;
+  there are no dependencies beyond the host.
 
 ## License
 
