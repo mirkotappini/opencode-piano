@@ -16,6 +16,7 @@ import { homedir } from "node:os"
 const PLAN_REL = join(".agents", "plan.md")
 const HOME = homedir()
 const POLL_MS = 1500
+const ROOT_TTL_MS = 10_000
 const SCAN_MESSAGES = 120
 
 type Status = "pending" | "active" | "done" | "blocked"
@@ -71,7 +72,9 @@ function parsePlan(text: string, root: string): Plan {
 }
 
 // Solo esiti positivi: un piano creato mentre la TUI è aperta deve comparire.
-const rootCache = new Map<string, string>()
+// Le voci scadono dopo ROOT_TTL_MS, così un piano più vicino (repo/sub/.agents/
+// plan.md) subentra al padre senza riavviare la TUI.
+const rootCache = new Map<string, { root: string; at: number }>()
 
 function canonical(path: string): string {
   try {
@@ -94,7 +97,7 @@ function planRoot(directory?: string): string | undefined {
   let current = canonical(directory)
   if (protectedDir(current)) return undefined
   const cached = rootCache.get(directory)
-  if (cached) return cached
+  if (cached && Date.now() - cached.at < ROOT_TTL_MS) return cached.root
   let found: string | undefined
   for (let depth = 0; depth < 16; depth += 1) {
     if (existsSync(join(current, ".git")) || existsSync(join(current, PLAN_REL))) {
@@ -105,7 +108,7 @@ function planRoot(directory?: string): string | undefined {
     if (parent === current || protectedDir(parent)) break
     current = parent
   }
-  if (found) rootCache.set(directory, found)
+  if (found) rootCache.set(directory, { root: found, at: Date.now() })
   return found
 }
 
